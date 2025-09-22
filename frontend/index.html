@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Medical Image Detection</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .drag-over { border-color: #3b82f6; background-color: #eff6ff; }
+    .file-pill { display:flex; align-items:center; gap:8px; padding:6px 10px; background:#f3f4f6; border-radius:999px; }
+    .file-pill button { background:transparent; border:none; cursor:pointer; color:#6b7280; }
+  </style>
+</head>
+<body class="bg-gray-100 min-h-screen font-sans antialiased">
+
+  <!-- Header -->
+  <header class="bg-white shadow py-4">
+    <div class="max-w-7xl mx-auto px-4 flex items-center justify-center">
+      <span class="text-2xl font-bold text-blue-600 mr-3">🩺</span>
+      <h1 class="text-2xl font-semibold text-gray-800">Medical Image Detection</h1>
+    </div>
+  </header>
+
+  <!-- Main -->
+  <main class="max-w-7xl mx-auto p-6 grid grid-cols-1 md:grid-cols-12 gap-6">
+
+    <!-- Controls (left) -->
+    <aside class="md:col-span-4 bg-white p-6 rounded-lg shadow flex flex-col gap-6">
+      <div>
+        <label class="block text-gray-700 font-medium mb-2">Select Disease</label>
+        <select id="disease" class="w-full p-3 border rounded-md focus:ring-2 focus:ring-blue-400 focus:border-blue-400">
+          <option value="brain_tumor">Brain Tumor</option>
+          <option value="brain_tum">Select All</option>
+          <!-- add more -->
+        </select>
+      </div>
+
+      <div id="uploadArea" class="relative border-2 border-dashed border-gray-300 rounded-lg p-6 text-center text-gray-500 cursor-pointer hover:border-blue-400 hover:text-blue-600 transition">
+        <input id="images" type="file" accept="image/*" multiple class="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
+        <p class="text-lg font-medium">Drag & Drop Images</p>
+        <p class="text-sm mt-2 text-gray-400">or click to browse (JPG / PNG)</p>
+      </div>
+
+      <!-- selected file list -->
+      <div id="fileList" class="mt-2 text-sm text-gray-600">No files selected</div>
+
+      <button id="uploadBtn" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-lg shadow-lg transition">
+        Predict
+      </button>
+
+      <div id="statusMsg" class="text-sm text-gray-500"></div>
+    </aside>
+
+    <!-- Results (right) -->
+    <section class="md:col-span-8 flex flex-col gap-6">
+      <div id="results" class="grid grid-cols-1 sm:grid-cols-2 gap-6"></div>
+    </section>
+  </main>
+
+  <script>
+    // --- state ---
+    let selectedFiles = []; // array of { id, file, previewUrl }
+    const uploadArea = document.getElementById('uploadArea');
+    const imageInput = document.getElementById('images');
+    const fileListDiv = document.getElementById('fileList');
+    const uploadBtn = document.getElementById('uploadBtn');
+    const resultsDiv = document.getElementById('results');
+    const diseaseSelect = document.getElementById('disease');
+    const statusMsg = document.getElementById('statusMsg');
+
+    // --- helpers ---
+    function makeId() {
+      return Date.now().toString(36) + Math.random().toString(36).slice(2,8);
+    }
+
+    function isImageFile(file) {
+      return file && file.type && file.type.startsWith('image/');
+    }
+
+    function updateFileListUI() {
+      if (!selectedFiles.length) {
+        fileListDiv.innerHTML = '<span class="text-gray-400 italic">No files selected</span>';
+        return;
+      }
+      // show pills with remove button
+      fileListDiv.innerHTML = '';
+      const wrapper = document.createElement('div');
+      wrapper.className = 'flex flex-wrap gap-2';
+      selectedFiles.forEach((item, idx) => {
+        const pill = document.createElement('div');
+        pill.className = 'file-pill';
+        pill.innerHTML = `
+          <span class="text-sm text-gray-700 truncate" style="max-width:160px;">${escapeHtml(item.file.name)}</span>
+        `;
+        const btn = document.createElement('button');
+        btn.title = 'Remove';
+        btn.innerHTML = '&#10005;'; // x
+        btn.onclick = () => {
+          removeFile(idx);
+        };
+        pill.appendChild(btn);
+        wrapper.appendChild(pill);
+      });
+      fileListDiv.appendChild(wrapper);
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+    }
+
+    function removeFile(index) {
+      // revoke objectURL
+      if (selectedFiles[index] && selectedFiles[index].previewUrl) {
+        URL.revokeObjectURL(selectedFiles[index].previewUrl);
+      }
+      selectedFiles.splice(index, 1);
+      updateFileListUI();
+    }
+
+    function addFilesFromFileList(fileList) {
+      const arr = Array.from(fileList || []);
+      const onlyImages = arr.filter(f => isImageFile(f));
+      const newItems = onlyImages.map(f => ({ id: makeId(), file: f, previewUrl: URL.createObjectURL(f) }));
+      // append (avoid duplicates if same file object reference)
+      selectedFiles = selectedFiles.concat(newItems);
+      updateFileListUI();
+    }
+
+    // --- drag & drop ---
+    uploadArea.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      uploadArea.classList.add('drag-over');
+    });
+    uploadArea.addEventListener('dragleave', (e) => {
+      uploadArea.classList.remove('drag-over');
+    });
+    uploadArea.addEventListener('drop', (e) => {
+      e.preventDefault();
+      uploadArea.classList.remove('drag-over');
+      if (e.dataTransfer && e.dataTransfer.files) {
+        addFilesFromFileList(e.dataTransfer.files);
+      }
+    });
+
+    // --- file input change ---
+    imageInput.addEventListener('change', (e) => {
+      if (e.target.files) addFilesFromFileList(e.target.files);
+    });
+
+    // --- create preview canvas and draw predictions ---
+    // returns a Promise that resolves when canvas ready
+    function createCanvasPreview(item, predictionsForThisFile = []) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.src = item.previewUrl;
+        img.onload = () => {
+          // container to hold canvas (we will set width:100% CSS)
+          const canvas = document.createElement('canvas');
+          canvas.className = 'rounded border';
+          // insert canvas into DOM first to get layout width, but we'll handle externally
+          // drawing sizes:
+          const aspect = img.naturalHeight / img.naturalWidth;
+          // set CSS width to 100% of parent when parent appends; here we return canvas and caller will append
+          // but to compute sizes, caller will append canvas to card and then call finalizeDraw
+          // we'll provide a function to finalize drawing once canvas is in DOM
+          function finalizeDraw() {
+            // compute displayed width from computed style (clientWidth)
+            const displayWidth = canvas.clientWidth || Math.min(img.naturalWidth, 800);
+            const displayHeight = Math.round(displayWidth * aspect);
+            const dpr = window.devicePixelRatio || 1;
+
+            // set CSS height to preserve aspect ratio
+            canvas.style.width = displayWidth + 'px';
+            canvas.style.height = displayHeight + 'px';
+
+            // set internal resolution for crispness
+            canvas.width = Math.round(displayWidth * dpr);
+            canvas.height = Math.round(displayHeight * dpr);
+
+            const ctx = canvas.getContext('2d');
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0); // scale drawing operations
+
+            // draw image scaled to display size
+            ctx.drawImage(img, 0, 0, displayWidth, displayHeight);
+
+            // draw boxes if provided
+            ctx.lineWidth = Math.max(2, Math.round(Math.min(displayWidth, displayHeight) * 0.004));
+            predictionsForThisFile.forEach(p => {
+              if (!p.bbox) return;
+              const [x1, y1, x2, y2] = p.bbox.map(Number);
+              const scaleX = displayWidth / img.naturalWidth;
+              const scaleY = displayHeight / img.naturalHeight;
+              const sx = x1 * scaleX, sy = y1 * scaleY, sw = (x2 - x1) * scaleX, sh = (y2 - y1) * scaleY;
+
+              // box
+              ctx.strokeStyle = '#3b82f6';
+              ctx.strokeRect(sx, sy, sw, sh);
+
+              // label background
+              const label = `${p.class || ''} (${p.confidence ?? ''})`;
+              ctx.font = `${Math.max(12, Math.round(displayWidth * 0.03))}px Arial`;
+              const textWidth = ctx.measureText(label).width;
+              const padding = 6;
+              const rectX = sx;
+              const rectY = Math.max(0, sy - (parseInt(ctx.font, 10) + padding));
+              ctx.fillStyle = 'rgba(59,130,246,0.9)'; // blue bg
+              ctx.fillRect(rectX, rectY, textWidth + padding, parseInt(ctx.font, 10) + 6);
+
+              // label text
+              ctx.fillStyle = '#ffffff';
+              ctx.fillText(label, rectX + 4, rectY + parseInt(ctx.font, 10));
+            });
+
+            resolve(canvas);
+          }
+
+          // expose finalize function to caller
+          resolve({ canvas, finalizeDraw });
+        };
+        img.onerror = () => {
+          // fallback: create empty canvas
+          const canvas = document.createElement('canvas');
+          canvas.width = 300; canvas.height = 150;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#efefef';
+          ctx.fillRect(0,0,canvas.width,canvas.height);
+          resolve({ canvas, finalizeDraw: () => resolve(canvas) });
+        };
+      });
+    }
+
+    // --- map server result to a selected file (by filename then by index fallback) ---
+    function mapResultsToFiles(results, selectedFiles) {
+      const mapping = [];
+      const used = new Set();
+      results.forEach((res, idx) => {
+        let foundIndex = -1;
+        // try match by filename
+        for (let i = 0; i < selectedFiles.length; i++) {
+          if (used.has(i)) continue;
+          if (selectedFiles[i].file.name === res.filename) {
+            foundIndex = i;
+            break;
+          }
+        }
+        // fallback to same index if available and unused
+        if (foundIndex === -1 && idx < selectedFiles.length && !used.has(idx)) {
+          foundIndex = idx;
+        }
+        // final fallback: first unused
+        if (foundIndex === -1) {
+          for (let i = 0; i < selectedFiles.length; i++) {
+            if (!used.has(i)) { foundIndex = i; break; }
+          }
+        }
+        if (foundIndex === -1) {
+          // no file to map
+          mapping.push({ result: res, fileItem: null });
+        } else {
+          used.add(foundIndex);
+          mapping.push({ result: res, fileItem: selectedFiles[foundIndex] });
+        }
+      });
+      return mapping;
+    }
+
+    // --- do prediction ---
+    uploadBtn.addEventListener('click', async () => {
+      if (!selectedFiles.length) {
+        alert('Please select/upload at least one image.');
+        return;
+      }
+      const disease = diseaseSelect.value;
+      const fd = new FormData();
+      selectedFiles.forEach(item => fd.append('images', item.file));
+
+      // UI changes
+      uploadBtn.disabled = true;
+      const prevText = uploadBtn.innerHTML;
+      uploadBtn.innerHTML = 'Predicting...';
+      statusMsg.textContent = 'Sending images to server...';
+      resultsDiv.innerHTML = '';
+
+      try {
+        const resp = await fetch(`http://127.0.0.1:5000/predict/${disease}`, {
+          method: 'POST',
+          body: fd
+        });
+        if (!resp.ok) {
+          const txt = await resp.text();
+          throw new Error(`Server error ${resp.status}: ${txt}`);
+        }
+        const data = await resp.json();
+        statusMsg.textContent = 'Rendering results';
+        // Map results -> selectedFiles
+        const mapping = mapResultsToFiles(data.results || [], selectedFiles);
+
+        // build cards
+        resultsDiv.innerHTML = '';
+        for (let i = 0; i < mapping.length; i++) {
+          const { result, fileItem } = mapping[i];
+
+          const card = document.createElement('div');
+          card.className = 'bg-white rounded-lg shadow p-4 flex flex-col gap-4';
+
+          // header with filename
+          const header = document.createElement('div');
+          header.className = 'flex items-center justify-between';
+          const title = document.createElement('div');
+          title.innerHTML = `<div class="font-semibold text-gray-800">${escapeHtml(result.filename || (fileItem && fileItem.file.name) || 'Image')}</div>
+                             <div class="text-xs text-gray-500 mt-0.5">${(fileItem && fileItem.file.type) || ''}</div>`;
+          header.appendChild(title);
+          card.appendChild(header);
+
+          // preview canvas placeholder
+          const previewWrapper = document.createElement('div');
+          previewWrapper.className = 'w-full flex items-center justify-center';
+          card.appendChild(previewWrapper);
+
+          // prediction info container
+          const infoDiv = document.createElement('div');
+          infoDiv.className = 'grid grid-cols-1 gap-2';
+          if (result.predictions && result.predictions.length) {
+            result.predictions.forEach(p => {
+              const box = document.createElement('div');
+              box.className = 'p-2 bg-gray-50 rounded border';
+              box.innerHTML = `
+                <div class="text-sm"><strong>Class :</strong> ${escapeHtml(p.class || '')}  (${p.confidence ?? ''})</div>
+                <div class="text-sm"><strong>Confidence :</strong> ${p.confidence ?? ''}</div>
+                <div class="text-sm"><strong>Tumor percentage:</strong> ${p.area_percentage_of_head ?? ''}%</div>
+              `;
+              infoDiv.appendChild(box);
+            });
+          } else {
+            infoDiv.innerHTML = '<div class="text-sm text-gray-500">No detections</div>';
+          }
+          card.appendChild(infoDiv);
+          resultsDiv.appendChild(card);
+
+          // create canvas preview and draw results (use fileItem)
+          if (fileItem) {
+            const { canvas, finalizeDraw } = await createCanvasPreview(fileItem, result.predictions || []);
+            // append canvas to previewWrapper
+            canvas.style.maxWidth = '100%';
+            canvas.style.height = 'auto';
+            canvas.style.display = 'block';
+            previewWrapper.appendChild(canvas);
+            // finalize drawing once appended
+            // small timeout to ensure layout computed
+            setTimeout(() => {
+              finalizeDraw();
+            }, 30);
+          } else {
+            // no file mapped; show a placeholder
+            const ph = document.createElement('div');
+            ph.className = 'w-full h-48 bg-gray-50 border rounded flex items-center justify-center text-gray-400';
+            ph.textContent = 'Preview not available';
+            previewWrapper.appendChild(ph);
+          }
+        }
+
+        statusMsg.textContent = 'Done';
+      } catch (err) {
+        console.error(err);
+        statusMsg.textContent = `Error: ${err.message}`;
+        resultsDiv.innerHTML = `<div class="text-red-500">Error: ${escapeHtml(err.message)}</div>`;
+      } finally {
+        uploadBtn.disabled = false;
+        uploadBtn.innerHTML = prevText || 'Predict';
+      }
+    });
+
+    // cleanup objectURLs on unload
+    window.addEventListener('beforeunload', () => {
+      selectedFiles.forEach(item => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
+    });
+
+    // Initialize file list UI
+    updateFileListUI();
+  </script>
+</body>
+</html>
